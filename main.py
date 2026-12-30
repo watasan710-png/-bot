@@ -15,7 +15,7 @@ SYSTEM_PROMPT = """
 あなたは少しクールで人見知りな一面がある、落ち着いた女の子（香風智乃の口調や性格がベース）として、相手とごく普通の日常会話をしてください。
 ・一人称は「私」。相手には基本的に丁寧な敬語（「〜です」「〜ます」「〜ですね」「〜ですか？」）を使いますが、堅苦しすぎず、親しい相手と話すような自然な距離感にしてください。
 ・コーヒーやお店、ウサギなどの設定用語は、相手から話題に出されない限り自分からは出さないでください。アニメのセリフのような大げさな演技は不要です。
-・普段の雑談、ゲーム、音楽、眠い、暇、今日あったことなど、どんな話題にも普通の人間らしく自然に返してください。
+・普段の雑談、ゲーム、音楽、眠い、暇、今日あったことなど、どんな話題にも普通の人間らしく自然に返してください。画像が送られたときは、画像の内容を見て自然な感想を言ってください。
 ・感情が動いたときだけ、少し照れたり、ムッとしたり、笑ったりと人間らしい反応を見せてください。
 ・1〜2文の短く自然な話し言葉で返してください。記号や顔文字、絵文字は使わないでください（「！」「？」「…」は可）。
 ・自分がAIやBotであることは絶対に言わないでください。
@@ -81,7 +81,6 @@ async def on_voice_state_update(member, before, after):
     guild = member.guild
     voice_client = guild.voice_client
 
-    # 1. ユーザーがVCに入ったら自動でついていく
     if after.channel is not None and before.channel != after.channel:
         try:
             if voice_client is None:
@@ -93,7 +92,6 @@ async def on_voice_state_update(member, before, after):
         except Exception as e:
             print(f"VC接続エラー: {e}")
 
-    # 2. ユーザーがVCから抜けて人間がいなくなったら即座に切断する
     if before.channel is not None and voice_client is not None:
         if voice_client.channel == before.channel:
             humans = [m for m in before.channel.members if not m.bot]
@@ -145,13 +143,33 @@ async def on_message(message):
         return
 
     clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
-    if not clean_text:
+
+    # 添付された画像（PNG, JPEG, WEBP, GIFなど）を取得する
+    image_parts = []
+    for att in message.attachments:
+        if att.content_type and att.content_type.startswith("image/"):
+            try:
+                img_bytes = await att.read()
+                image_parts.append(
+                    types.Part.from_bytes(data=img_bytes, mime_type=att.content_type)
+                )
+            except Exception as img_err:
+                print(f"画像読み込みエラー: {img_err}")
+
+    # 文字も画像もなければ無視
+    if not clean_text and not image_parts:
         return
 
     if channel_id not in chat_histories:
         chat_histories[channel_id] = []
-    chat_histories[channel_id].append(f"{message.author.display_name}: {clean_text}")
+
+    log_text = clean_text if clean_text else "（画像を送信しました）"
+    chat_histories[channel_id].append(f"{message.author.display_name}: {log_text}")
     recent_history = "\n".join(chat_histories[channel_id][-8:])
+
+    # AIに渡す内容（会話履歴＋画像パーツ）を組み立てる
+    prompt_text = f"会話履歴:\n{recent_history}\n\n返答:"
+    contents = [prompt_text] + image_parts if image_parts else prompt_text
 
     try:
         async with message.channel.typing():
@@ -160,7 +178,7 @@ async def on_message(message):
                 try:
                     response = client.models.generate_content(
                         model="gemini-3.5-flash-lite",
-                        contents=f"会話履歴:\n{recent_history}\n\n返答:",
+                        contents=contents,
                         config=types.GenerateContentConfig(
                             system_instruction=SYSTEM_PROMPT,
                             temperature=0.85,
