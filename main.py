@@ -1,4 +1,4 @@
-import os, io, gc, uuid, asyncio
+import os, io, gc, time, uuid, asyncio
 import discord
 from discord.ext import commands
 import speech_recognition as sr
@@ -12,6 +12,8 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 recognizer = sr.Recognizer()
+recognizer.energy_threshold = 150
+recognizer.dynamic_energy_threshold = True
 
 SYSTEM_PROMPT = """
 あなたは少しクールで人見知りな一面がある、落ち着いた女の子（香風智乃の口調や性格がベース）として、相手とごく普通の日常会話をしてください。
@@ -30,6 +32,7 @@ recording_tasks = {}
 intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
+intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 async def handle_ping(request):
@@ -110,6 +113,8 @@ async def generate_and_reply(channel, user_name, user_text, voice_client=None, r
         await channel.send(f"すみません、少し聞き逃してしまいました…。（原因: {e}）")
 
 async def finished_callback(sink: discord.sinks.WaveSink, channel: discord.TextChannel, vc: discord.VoiceClient):
+    if not sink.audio_data:
+        return
     for user_id, audio in sink.audio_data.items():
         user = bot.get_user(user_id)
         if user and user.bot:
@@ -117,23 +122,28 @@ async def finished_callback(sink: discord.sinks.WaveSink, channel: discord.TextC
         user_name = user.display_name if user else "相手"
         audio.file.seek(0)
         wav_bytes = audio.file.read()
-        if len(wav_bytes) < 76800:
+        print(f"音声データ受信 ({user_name}): {len(wav_bytes)} bytes")
+        if len(wav_bytes) < 10000:
             continue
         def recognize(data):
             try:
                 with sr.AudioFile(io.BytesIO(data)) as source:
                     audio_data = recognizer.record(source)
                 return recognizer.recognize_google(audio_data, language="ja-JP")
-            except Exception:
+            except sr.UnknownValueError:
+                return None
+            except Exception as err:
+                print(f"音声認識詳細エラー: {err}")
                 return None
         text = await bot.loop.run_in_executor(None, recognize, wav_bytes)
         del wav_bytes
         gc.collect()
         if text and len(text.strip()) > 0:
+            print(f"聞き取り成功 ({user_name}): {text}")
             await generate_and_reply(channel, user_name, text, vc)
 
 async def listen_loop(vc: discord.VoiceClient, channel: discord.TextChannel):
-    await asyncio.sleep(2.5)
+    await asyncio.sleep(2.0)
     while vc.is_connected():
         if vc.is_playing():
             await asyncio.sleep(0.3)
@@ -141,7 +151,7 @@ async def listen_loop(vc: discord.VoiceClient, channel: discord.TextChannel):
         try:
             sink = discord.sinks.WaveSink()
             vc.start_recording(sink, finished_callback, channel, vc)
-            await asyncio.sleep(4.5)
+            await asyncio.sleep(3.5)
             if vc.recording:
                 vc.stop_recording()
             await asyncio.sleep(0.3)
@@ -166,6 +176,8 @@ async def on_voice_state_update(member, before, after):
         return
     guild = member.guild
     voice_client = guild.voice_client
+
+    # 1. ユーザーがVCに入った・移動した場合はついていく
     if after.channel is not None and before.channel != after.channel:
         try:
             if voice_client is None:
@@ -175,12 +187,16 @@ async def on_voice_state_update(member, before, after):
                 start_vc_listener(guild.id, vc, after.channel)
             elif voice_client.channel != after.channel:
                 await voice_client.move_to(after.channel)
+                start_vc_listener(guild.id, voice_client, after.channel)
         except Exception as e:
             print(f"VC接続エラー: {e}")
+
+    # 2. ユーザーがVCから抜けた・移動した場合、人間がいなくなったら即座に切断する
     if before.channel is not None and voice_client is not None:
         if voice_client.channel == before.channel:
             humans = [m for m in before.channel.members if not m.bot]
             if len(humans) == 0:
+                print("人がいなくなったためVCを自動退出します")
                 if guild.id in recording_tasks:
                     recording_tasks[guild.id].cancel()
                 if voice_client.recording:
