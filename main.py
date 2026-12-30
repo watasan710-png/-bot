@@ -156,7 +156,6 @@ class VoiceListener(voice_recv.AudioSink):
         if uid not in self.buffers:
             self.buffers[uid] = {"user": user, "pcm": bytearray()}
 
-        # メモリ節約のため最大約8秒分（約1.5MB）で上限をかける
         if len(self.buffers[uid]["pcm"]) < 1536000:
             self.buffers[uid]["pcm"].extend(data.pcm)
             self.last_spoke[uid] = time.time()
@@ -169,11 +168,10 @@ class VoiceListener(voice_recv.AudioSink):
                 buf_info = self.buffers.get(uid)
                 if not buf_info:
                     continue
-                # 1.2秒無音が続いた、または上限（8秒）に達したら処理開始
                 if (now - self.last_spoke[uid] > 1.2 or len(buf_info["pcm"]) >= 1536000) and uid not in self.processing:
                     self.buffers.pop(uid, None)
                     self.last_spoke.pop(uid, None)
-                    if len(buf_info["pcm"]) > 57600:  # 0.3秒以上の音声のみ処理
+                    if len(buf_info["pcm"]) > 57600:
                         self.processing.add(uid)
                         self.loop.create_task(self.process_audio(buf_info["user"], bytes(buf_info["pcm"])))
 
@@ -299,3 +297,5 @@ async def on_message(message):
     if channel_id in muted_channels and not is_mentioned:
         return
 
+    clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
+    if not clean_text:
