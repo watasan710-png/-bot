@@ -1,9 +1,4 @@
-import os
-import io
-import gc
-import time
-import uuid
-import asyncio
+import os, io, gc, uuid, asyncio
 import discord
 from discord.ext import commands
 import speech_recognition as sr
@@ -20,14 +15,11 @@ recognizer = sr.Recognizer()
 
 SYSTEM_PROMPT = """
 あなたは少しクールで人見知りな一面がある、落ち着いた女の子（香風智乃の口調や性格がベース）として、相手とごく普通の日常会話をしてください。
-
-【会話のルール】
 ・一人称は「私」。相手には基本的に丁寧な敬語（「〜です」「〜ます」「〜ですね」「〜ですか？」）を使いますが、堅苦しすぎず、親しい相手と話すような自然な距離感にしてください。
 ・コーヒーやお店、ウサギなどの設定用語は、相手から話題に出されない限り自分からは出さないでください。アニメのセリフのような大げさな演技は不要です。
 ・普段の雑談、ゲーム、音楽、眠い、暇、今日あったことなど、どんな話題にも普通の人間らしく自然に返してください。
 ・感情が動いたときだけ、少し照れたり、ムッとしたり、笑ったりと人間らしい反応を見せてください。
-・チャットでも通話でもテンポよく会話できるよう、1〜2文の短く自然な話し言葉で返してください。
-・音声でもそのまま読み上げるため、記号や顔文字、絵文字は使わないでください（「！」「？」「…」は使って大丈夫です）。
+・1〜2文の短く自然な話し言葉で返してください。記号や顔文字、絵文字は使わないでください（「！」「？」「…」は可）。
 ・自分がAIやBotであることは絶対に言わないでください。
 """
 
@@ -59,23 +51,16 @@ async def speak_text(voice_client, text):
         uid = uuid.uuid4().hex
         mp3_file = f"reply_{uid}.mp3"
         wav_file = f"reply_{uid}.wav"
-
         communicate = edge_tts.Communicate(text, "ja-JP-NanamiNeural", pitch="+18Hz", rate="+8%")
         await communicate.save(mp3_file)
-
         process = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", mp3_file, "-ar", "48000", "-ac", "2", "-filter:a", "volume=1.5", wav_file,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
         )
         await process.wait()
-
         while voice_client.is_playing():
             await asyncio.sleep(0.1)
-
         def after_play(error):
-            if error:
-                print(f"再生後エラー: {error}")
             for f in (mp3_file, wav_file):
                 if os.path.exists(f):
                     try:
@@ -83,7 +68,6 @@ async def speak_text(voice_client, text):
                     except Exception:
                         pass
             gc.collect()
-
         voice_client.play(discord.FFmpegPCMAudio(wav_file), after=after_play)
     except Exception as e:
         print(f"音声再生エラー: {e}")
@@ -92,10 +76,8 @@ async def generate_and_reply(channel, user_name, user_text, voice_client=None, r
     channel_id = channel.id
     if channel_id not in chat_histories:
         chat_histories[channel_id] = []
-
     chat_histories[channel_id].append(f"{user_name}: {user_text}")
     recent_history = "\n".join(chat_histories[channel_id][-6:])
-
     try:
         reply_text = None
         for attempt in range(3):
@@ -116,36 +98,27 @@ async def generate_and_reply(channel, user_name, user_text, voice_client=None, r
                     await asyncio.sleep(1.5)
                 else:
                     raise api_err
-
         chat_histories[channel_id].append(f"私: {reply_text}")
-
         if reply_message:
             await reply_message.reply(reply_text)
         else:
             await channel.send(f"**{user_name}**: {user_text}\n**チノ**: {reply_text}")
-
         if voice_client and voice_client.is_connected():
             await speak_text(voice_client, reply_text)
-
     except Exception as e:
         print(f"AI生成エラー: {e}")
         await channel.send(f"すみません、少し聞き逃してしまいました…。（原因: {e}）")
 
-# 録音データを受け取ったときのコールバック処理
 async def finished_callback(sink: discord.sinks.WaveSink, channel: discord.TextChannel, vc: discord.VoiceClient):
     for user_id, audio in sink.audio_data.items():
         user = bot.get_user(user_id)
         if user and user.bot:
             continue
-
         user_name = user.display_name if user else "相手"
         audio.file.seek(0)
         wav_bytes = audio.file.read()
-
-        # 無音・極端に短いデータ（約0.4秒未満）は無視する
         if len(wav_bytes) < 76800:
             continue
-
         def recognize(data):
             try:
                 with sr.AudioFile(io.BytesIO(data)) as source:
@@ -153,23 +126,18 @@ async def finished_callback(sink: discord.sinks.WaveSink, channel: discord.TextC
                 return recognizer.recognize_google(audio_data, language="ja-JP")
             except Exception:
                 return None
-
         text = await bot.loop.run_in_executor(None, recognize, wav_bytes)
         del wav_bytes
         gc.collect()
-
         if text and len(text.strip()) > 0:
             await generate_and_reply(channel, user_name, text, vc)
 
-# 通話中に4.5秒ごとに音声を区切って聞き取るループ処理
 async def listen_loop(vc: discord.VoiceClient, channel: discord.TextChannel):
     await asyncio.sleep(2.5)
     while vc.is_connected():
-        # Bot自身が喋っている間は録音しない
         if vc.is_playing():
             await asyncio.sleep(0.3)
             continue
-
         try:
             sink = discord.sinks.WaveSink()
             vc.start_recording(sink, finished_callback, channel, vc)
@@ -196,10 +164,8 @@ async def on_ready():
 async def on_voice_state_update(member, before, after):
     if member.bot:
         return
-
     guild = member.guild
     voice_client = guild.voice_client
-
     if after.channel is not None and before.channel != after.channel:
         try:
             if voice_client is None:
@@ -211,7 +177,6 @@ async def on_voice_state_update(member, before, after):
                 await voice_client.move_to(after.channel)
         except Exception as e:
             print(f"VC接続エラー: {e}")
-
     if before.channel is not None and voice_client is not None:
         if voice_client.channel == before.channel:
             humans = [m for m in before.channel.members if not m.bot]
@@ -262,22 +227,17 @@ async def unmute(ctx):
 async def on_message(message):
     if message.author.bot:
         return
-
     if message.content.startswith("!"):
         await bot.process_commands(message)
         return
-
     channel_id = message.channel.id
     is_mentioned = bot.user in message.mentions
     is_in_vc = message.guild and message.guild.voice_client is not None
-
     if channel_id in muted_channels and not is_mentioned:
         return
-
     clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
     if not clean_text:
         return
-
     async with message.channel.typing():
         vc = message.guild.voice_client if is_in_vc else None
         await generate_and_reply(message.channel, message.author.display_name, clean_text, vc, reply_message=message)
