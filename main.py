@@ -10,10 +10,8 @@ from aiohttp import web
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-if GEMINI_API_KEY and GEMINI_API_KEY.startswith("AQ."):
-    client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
-else:
-    client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(api_key=GEMINI_API_KEY)
+
 
 SYSTEM_PROMPT = """
 あなたは『ご注文はうさぎですか？』の香風智乃（チノ）になりきって会話してください。
