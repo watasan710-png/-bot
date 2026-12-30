@@ -1,12 +1,11 @@
 import os
 import io
 import gc
-import wave
 import time
 import uuid
 import asyncio
 import discord
-from discord.ext import commands, voice_recv
+from discord.ext import commands
 import speech_recognition as sr
 from google import genai
 from google.genai import types
@@ -34,6 +33,7 @@ SYSTEM_PROMPT = """
 
 chat_histories = {}
 muted_channels = set()
+recording_tasks = {}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -131,89 +131,61 @@ async def generate_and_reply(channel, user_name, user_text, voice_client=None, r
         print(f"AI生成エラー: {e}")
         await channel.send(f"すみません、少し聞き逃してしまいました…。（原因: {e}）")
 
-class VoiceListener(voice_recv.AudioSink):
-    def __init__(self, loop, text_channel, voice_client):
-        super().__init__()
-        self.loop = loop
-        self.text_channel = text_channel
-        self.voice_client = voice_client
-        self.buffers = {}
-        self.last_spoke = {}
-        self.processing = set()
-        self.task = self.loop.create_task(self.check_silence())
+# 録音データを受け取ったときのコールバック処理
+async def finished_callback(sink: discord.sinks.WaveSink, channel: discord.TextChannel, vc: discord.VoiceClient):
+    for user_id, audio in sink.audio_data.items():
+        user = bot.get_user(user_id)
+        if user and user.bot:
+            continue
 
-    def wants_opus(self) -> bool:
-        return False
+        user_name = user.display_name if user else "相手"
+        audio.file.seek(0)
+        wav_bytes = audio.file.read()
 
-    def write(self, user, data: voice_recv.VoiceData):
-        if user is None or user.bot or self.voice_client.is_playing():
-            return
+        # 無音・極端に短いデータ（約0.4秒未満）は無視する
+        if len(wav_bytes) < 76800:
+            continue
 
-        uid = user.id
-        if uid in self.processing:
-            return
+        def recognize(data):
+            try:
+                with sr.AudioFile(io.BytesIO(data)) as source:
+                    audio_data = recognizer.record(source)
+                return recognizer.recognize_google(audio_data, language="ja-JP")
+            except Exception:
+                return None
 
-        if uid not in self.buffers:
-            self.buffers[uid] = {"user": user, "pcm": bytearray()}
-
-        if len(self.buffers[uid]["pcm"]) < 1536000:
-            self.buffers[uid]["pcm"].extend(data.pcm)
-            self.last_spoke[uid] = time.time()
-
-    async def check_silence(self):
-        while self.voice_client.is_connected():
-            await asyncio.sleep(0.3)
-            now = time.time()
-            for uid in list(self.last_spoke.keys()):
-                buf_info = self.buffers.get(uid)
-                if not buf_info:
-                    continue
-                if (now - self.last_spoke[uid] > 1.2 or len(buf_info["pcm"]) >= 1536000) and uid not in self.processing:
-                    self.buffers.pop(uid, None)
-                    self.last_spoke.pop(uid, None)
-                    if len(buf_info["pcm"]) > 57600:
-                        self.processing.add(uid)
-                        self.loop.create_task(self.process_audio(buf_info["user"], bytes(buf_info["pcm"])))
-
-    async def process_audio(self, user, pcm_data):
-        try:
-            wav_io = io.BytesIO()
-            with wave.open(wav_io, "wb") as wf:
-                wf.setnchannels(2)
-                wf.setsampwidth(2)
-                wf.setframerate(48000)
-                wf.writeframes(pcm_data)
-            wav_io.seek(0)
-
-            def recognize():
-                with sr.AudioFile(wav_io) as source:
-                    audio = recognizer.record(source)
-                return recognizer.recognize_google(audio, language="ja-JP")
-
-            text = await self.loop.run_in_executor(None, recognize)
-            wav_io.close()
-            del pcm_data
-            gc.collect()
-
-            if text and len(text.strip()) > 0:
-                await generate_and_reply(self.text_channel, user.display_name, text, self.voice_client)
-        except sr.UnknownValueError:
-            pass
-        except Exception as e:
-            print(f"音声認識エラー: {e}")
-        finally:
-            self.processing.discard(user.id)
-            gc.collect()
-
-    def cleanup(self):
-        self.buffers.clear()
-        self.last_spoke.clear()
-        self.task.cancel()
+        text = await bot.loop.run_in_executor(None, recognize, wav_bytes)
+        del wav_bytes
         gc.collect()
 
-def start_listening(vc, channel):
-    if not vc.is_listening():
-        vc.listen(VoiceListener(bot.loop, channel, vc))
+        if text and len(text.strip()) > 0:
+            await generate_and_reply(channel, user_name, text, vc)
+
+# 通話中に4.5秒ごとに音声を区切って聞き取るループ処理
+async def listen_loop(vc: discord.VoiceClient, channel: discord.TextChannel):
+    await asyncio.sleep(2.5)
+    while vc.is_connected():
+        # Bot自身が喋っている間は録音しない
+        if vc.is_playing():
+            await asyncio.sleep(0.3)
+            continue
+
+        try:
+            sink = discord.sinks.WaveSink()
+            vc.start_recording(sink, finished_callback, channel, vc)
+            await asyncio.sleep(4.5)
+            if vc.recording:
+                vc.stop_recording()
+            await asyncio.sleep(0.3)
+        except Exception as e:
+            print(f"録音ループエラー: {e}")
+            await asyncio.sleep(1.0)
+        gc.collect()
+
+def start_vc_listener(guild_id, vc, channel):
+    if guild_id in recording_tasks:
+        recording_tasks[guild_id].cancel()
+    recording_tasks[guild_id] = bot.loop.create_task(listen_loop(vc, channel))
 
 @bot.event
 async def on_ready():
@@ -231,10 +203,10 @@ async def on_voice_state_update(member, before, after):
     if after.channel is not None and before.channel != after.channel:
         try:
             if voice_client is None:
-                vc = await after.channel.connect(cls=voice_recv.VoiceRecvClient)
-                start_listening(vc, after.channel)
+                vc = await after.channel.connect()
                 await asyncio.sleep(1.0)
                 await speak_text(vc, f"{member.display_name}さん、お疲れ様です。何かお話ししますか？")
+                start_vc_listener(guild.id, vc, after.channel)
             elif voice_client.channel != after.channel:
                 await voice_client.move_to(after.channel)
         except Exception as e:
@@ -244,8 +216,10 @@ async def on_voice_state_update(member, before, after):
         if voice_client.channel == before.channel:
             humans = [m for m in before.channel.members if not m.bot]
             if len(humans) == 0:
-                if voice_client.is_listening():
-                    voice_client.stop_listening()
+                if guild.id in recording_tasks:
+                    recording_tasks[guild.id].cancel()
+                if voice_client.recording:
+                    voice_client.stop_recording()
                 await voice_client.disconnect()
                 gc.collect()
 
@@ -255,18 +229,21 @@ async def join(ctx):
         channel = ctx.author.voice.channel
         if ctx.voice_client:
             await ctx.voice_client.move_to(channel)
+            vc = ctx.voice_client
         else:
-            vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
-            start_listening(vc, channel)
+            vc = await channel.connect()
         msg = "お邪魔します。何か御用でしょうか？"
         await ctx.send(msg)
-        await speak_text(ctx.voice_client, msg)
+        await speak_text(vc, msg)
+        start_vc_listener(ctx.guild.id, vc, channel)
 
 @bot.command()
 async def leave(ctx):
     if ctx.voice_client:
-        if ctx.voice_client.is_listening():
-            ctx.voice_client.stop_listening()
+        if ctx.guild.id in recording_tasks:
+            recording_tasks[ctx.guild.id].cancel()
+        if ctx.voice_client.recording:
+            ctx.voice_client.stop_recording()
         await ctx.send("それでは、私はそろそろ失礼しますね。お疲れ様でした。")
         await ctx.voice_client.disconnect()
         gc.collect()
@@ -298,11 +275,11 @@ async def on_message(message):
         return
 
     clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
-    if not clean_text:        return
+    if not clean_text:
+        return
 
     async with message.channel.typing():
         vc = message.guild.voice_client if is_in_vc else None
         await generate_and_reply(message.channel, message.author.display_name, clean_text, vc, reply_message=message)
 
 bot.run(DISCORD_TOKEN)
-
