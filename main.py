@@ -1,8 +1,13 @@
 import os
+import io
+import gc
+import wave
+import time
 import uuid
 import asyncio
 import discord
-from discord.ext import commands
+from discord.ext import commands, voice_recv
+import speech_recognition as sr
 from google import genai
 from google.genai import types
 import edge_tts
@@ -12,6 +17,7 @@ DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+recognizer = sr.Recognizer()
 
 SYSTEM_PROMPT = """
 あなたは少しクールで人見知りな一面がある、落ち着いた女の子（香風智乃の口調や性格がベース）として、相手とごく普通の日常会話をしてください。
@@ -76,10 +82,140 @@ async def speak_text(voice_client, text):
                         os.remove(f)
                     except Exception:
                         pass
+            gc.collect()
 
         voice_client.play(discord.FFmpegPCMAudio(wav_file), after=after_play)
     except Exception as e:
         print(f"音声再生エラー: {e}")
+
+async def generate_and_reply(channel, user_name, user_text, voice_client=None, reply_message=None):
+    channel_id = channel.id
+    if channel_id not in chat_histories:
+        chat_histories[channel_id] = []
+
+    chat_histories[channel_id].append(f"{user_name}: {user_text}")
+    recent_history = "\n".join(chat_histories[channel_id][-6:])
+
+    try:
+        reply_text = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=f"会話履歴:\n{recent_history}\n\n返答:",
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        temperature=0.85,
+                        max_output_tokens=150,
+                    )
+                )
+                reply_text = response.text.strip()
+                break
+            except Exception as api_err:
+                if "503" in str(api_err) and attempt < 2:
+                    await asyncio.sleep(1.5)
+                else:
+                    raise api_err
+
+        chat_histories[channel_id].append(f"私: {reply_text}")
+
+        if reply_message:
+            await reply_message.reply(reply_text)
+        else:
+            await channel.send(f"**{user_name}**: {user_text}\n**チノ**: {reply_text}")
+
+        if voice_client and voice_client.is_connected():
+            await speak_text(voice_client, reply_text)
+
+    except Exception as e:
+        print(f"AI生成エラー: {e}")
+        await channel.send(f"すみません、少し聞き逃してしまいました…。（原因: {e}）")
+
+class VoiceListener(voice_recv.AudioSink):
+    def __init__(self, loop, text_channel, voice_client):
+        super().__init__()
+        self.loop = loop
+        self.text_channel = text_channel
+        self.voice_client = voice_client
+        self.buffers = {}
+        self.last_spoke = {}
+        self.processing = set()
+        self.task = self.loop.create_task(self.check_silence())
+
+    def wants_opus(self) -> bool:
+        return False
+
+    def write(self, user, data: voice_recv.VoiceData):
+        if user is None or user.bot or self.voice_client.is_playing():
+            return
+
+        uid = user.id
+        if uid in self.processing:
+            return
+
+        if uid not in self.buffers:
+            self.buffers[uid] = {"user": user, "pcm": bytearray()}
+
+        # メモリ節約のため最大約8秒分（約1.5MB）で上限をかける
+        if len(self.buffers[uid]["pcm"]) < 1536000:
+            self.buffers[uid]["pcm"].extend(data.pcm)
+            self.last_spoke[uid] = time.time()
+
+    async def check_silence(self):
+        while self.voice_client.is_connected():
+            await asyncio.sleep(0.3)
+            now = time.time()
+            for uid in list(self.last_spoke.keys()):
+                buf_info = self.buffers.get(uid)
+                if not buf_info:
+                    continue
+                # 1.2秒無音が続いた、または上限（8秒）に達したら処理開始
+                if (now - self.last_spoke[uid] > 1.2 or len(buf_info["pcm"]) >= 1536000) and uid not in self.processing:
+                    self.buffers.pop(uid, None)
+                    self.last_spoke.pop(uid, None)
+                    if len(buf_info["pcm"]) > 57600:  # 0.3秒以上の音声のみ処理
+                        self.processing.add(uid)
+                        self.loop.create_task(self.process_audio(buf_info["user"], bytes(buf_info["pcm"])))
+
+    async def process_audio(self, user, pcm_data):
+        try:
+            wav_io = io.BytesIO()
+            with wave.open(wav_io, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(48000)
+                wf.writeframes(pcm_data)
+            wav_io.seek(0)
+
+            def recognize():
+                with sr.AudioFile(wav_io) as source:
+                    audio = recognizer.record(source)
+                return recognizer.recognize_google(audio, language="ja-JP")
+
+            text = await self.loop.run_in_executor(None, recognize)
+            wav_io.close()
+            del pcm_data
+            gc.collect()
+
+            if text and len(text.strip()) > 0:
+                await generate_and_reply(self.text_channel, user.display_name, text, self.voice_client)
+        except sr.UnknownValueError:
+            pass
+        except Exception as e:
+            print(f"音声認識エラー: {e}")
+        finally:
+            self.processing.discard(user.id)
+            gc.collect()
+
+    def cleanup(self):
+        self.buffers.clear()
+        self.last_spoke.clear()
+        self.task.cancel()
+        gc.collect()
+
+def start_listening(vc, channel):
+    if not vc.is_listening():
+        vc.listen(VoiceListener(bot.loop, channel, vc))
 
 @bot.event
 async def on_ready():
@@ -97,7 +233,8 @@ async def on_voice_state_update(member, before, after):
     if after.channel is not None and before.channel != after.channel:
         try:
             if voice_client is None:
-                vc = await after.channel.connect()
+                vc = await after.channel.connect(cls=voice_recv.VoiceRecvClient)
+                start_listening(vc, after.channel)
                 await asyncio.sleep(1.0)
                 await speak_text(vc, f"{member.display_name}さん、お疲れ様です。何かお話ししますか？")
             elif voice_client.channel != after.channel:
@@ -109,7 +246,10 @@ async def on_voice_state_update(member, before, after):
         if voice_client.channel == before.channel:
             humans = [m for m in before.channel.members if not m.bot]
             if len(humans) == 0:
+                if voice_client.is_listening():
+                    voice_client.stop_listening()
                 await voice_client.disconnect()
+                gc.collect()
 
 @bot.command()
 async def join(ctx):
@@ -118,7 +258,8 @@ async def join(ctx):
         if ctx.voice_client:
             await ctx.voice_client.move_to(channel)
         else:
-            await channel.connect()
+            vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
+            start_listening(vc, channel)
         msg = "お邪魔します。何か御用でしょうか？"
         await ctx.send(msg)
         await speak_text(ctx.voice_client, msg)
@@ -126,8 +267,11 @@ async def join(ctx):
 @bot.command()
 async def leave(ctx):
     if ctx.voice_client:
+        if ctx.voice_client.is_listening():
+            ctx.voice_client.stop_listening()
         await ctx.send("それでは、私はそろそろ失礼しますね。お疲れ様でした。")
         await ctx.voice_client.disconnect()
+        gc.collect()
 
 @bot.command()
 async def mute(ctx):
@@ -155,46 +299,3 @@ async def on_message(message):
     if channel_id in muted_channels and not is_mentioned:
         return
 
-    clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
-    if not clean_text:
-        return
-
-    if channel_id not in chat_histories:
-        chat_histories[channel_id] = []
-
-    chat_histories[channel_id].append(f"{message.author.display_name}: {clean_text}")
-    recent_history = "\n".join(chat_histories[channel_id][-8:])
-
-    try:
-        async with message.channel.typing():
-            reply_text = None
-            for attempt in range(3):
-                try:
-                    response = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
-                        contents=f"会話履歴:\n{recent_history}\n\n返答:",
-                        config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
-                            temperature=0.85,
-                            max_output_tokens=150,
-                        )
-                    )
-                    reply_text = response.text.strip()
-                    break
-                except Exception as api_err:
-                    if "503" in str(api_err) and attempt < 2:
-                        await asyncio.sleep(1.5)
-                    else:
-                        raise api_err
-
-            chat_histories[channel_id].append(f"私: {reply_text}")
-            await message.reply(reply_text)
-
-            if is_in_vc:
-                await speak_text(message.guild.voice_client, reply_text)
-
-    except Exception as e:
-        print(f"AI生成エラー: {e}")
-        await message.channel.send(f"すみません、少し考え事をしていて聞き逃してしまいました…。（原因: {e}）")
-
-bot.run(DISCORD_TOKEN)
