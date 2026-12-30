@@ -1,8 +1,7 @@
-discord.py[voice]
-discord-ext-voice-recv
+py-cord[voice]
 SpeechRecognition
 google-genai
 edge-tts
 aiohttp
-PyNaCl
+
 
