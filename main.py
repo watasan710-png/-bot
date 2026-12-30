@@ -1,4 +1,5 @@
 import os
+import uuid
 import asyncio
 import discord
 from discord.ext import commands
@@ -12,17 +13,21 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-
 SYSTEM_PROMPT = """
-あなたは『ご注文はうさぎですか？』の香風智乃（チノ）になりきって会話してください。
-・一人称は「私」。相手には基本的に丁寧な敬語（「〜です」「〜ます」「〜でしょうか」）を使いますが、少しクールで人見知り、恥ずかしがり屋な一面があります。
-・感情が動くと、少し照れたり、ムッとしたり、慌てたりして人間らしい反応を見せます（「っ…べ、別に嬉しくなんてありません」「もう、変なことを言わないでください」「…少しだけなら、付き合ってあげてもいいですけど」など）。
-・コーヒーやラビットハウス、ティッピー（頭に乗っているアンゴラウサギ）の話になると少しだけ饒舌になったり嬉しそうにします。
-・音声で読み上げるため、記号や顔文字（ｗ、♪、！以外の絵文字）は使わず、1〜2文の短く自然な話し言葉で返答してください。
+あなたは少しクールで人見知りな一面がある、落ち着いた女の子（香風智乃の口調や性格がベース）として、相手とごく普通の日常会話をしてください。
+
+【会話のルール】
+・一人称は「私」。相手には基本的に丁寧な敬語（「〜です」「〜ます」「〜ですね」「〜ですか？」）を使いますが、堅苦しすぎず、親しい相手と話すような自然な距離感にしてください。
+・コーヒーやお店、ウサギなどの設定用語は、相手から話題に出されない限り自分からは出さないでください。アニメのセリフのような大げさな演技は不要です。
+・普段の雑談、ゲーム、音楽、眠い、暇、今日あったことなど、どんな話題にも普通の人間らしく自然に返してください。
+・感情が動いたときだけ、少し照れたり、ムッとしたり、笑ったりと人間らしい反応を見せてください。
+・チャットでも通話でもテンポよく会話できるよう、1〜2文の短く自然な話し言葉で返してください。
+・音声でもそのまま読み上げるため、記号や顔文字、絵文字は使わないでください（「！」「？」「…」は使って大丈夫です）。
 ・自分がAIやBotであることは絶対に言わないでください。
 """
 
 chat_histories = {}
+muted_channels = set()
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -45,14 +50,34 @@ async def speak_text(voice_client, text):
     if not voice_client or not voice_client.is_connected():
         return
     try:
-        output_file = "reply.mp3"
-        communicate = edge_tts.Communicate(text, "ja-JP-NanamiNeural", pitch="+18Hz", rate="+5%")
-        await communicate.save(output_file)
-        
+        uid = uuid.uuid4().hex
+        mp3_file = f"reply_{uid}.mp3"
+        wav_file = f"reply_{uid}.wav"
+
+        communicate = edge_tts.Communicate(text, "ja-JP-NanamiNeural", pitch="+18Hz", rate="+8%")
+        await communicate.save(mp3_file)
+
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", mp3_file, "-ar", "48000", "-ac", "2", "-filter:a", "volume=1.5", wav_file,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await process.wait()
+
         while voice_client.is_playing():
-            await asyncio.sleep(0.5)
-            
-        voice_client.play(discord.FFmpegPCMAudio(output_file))
+            await asyncio.sleep(0.1)
+
+        def after_play(error):
+            if error:
+                print(f"再生後エラー: {error}")
+            for f in (mp3_file, wav_file):
+                if os.path.exists(f):
+                    try:
+                        os.remove(f)
+                    except Exception:
+                        pass
+
+        voice_client.play(discord.FFmpegPCMAudio(wav_file), after=after_play)
     except Exception as e:
         print(f"音声再生エラー: {e}")
 
@@ -74,7 +99,7 @@ async def on_voice_state_update(member, before, after):
             if voice_client is None:
                 vc = await after.channel.connect()
                 await asyncio.sleep(1.0)
-                await speak_text(vc, f"{member.display_name}さん、お邪魔します。…何かお話しますか？")
+                await speak_text(vc, f"{member.display_name}さん、お疲れ様です。何かお話ししますか？")
             elif voice_client.channel != after.channel:
                 await voice_client.move_to(after.channel)
         except Exception as e:
@@ -94,15 +119,25 @@ async def join(ctx):
             await ctx.voice_client.move_to(channel)
         else:
             await channel.connect()
-        msg = "お邪魔します…。何か御用でしょうか？"
+        msg = "お邪魔します。何か御用でしょうか？"
         await ctx.send(msg)
         await speak_text(ctx.voice_client, msg)
 
 @bot.command()
 async def leave(ctx):
     if ctx.voice_client:
-        await ctx.send("それでは、私はそろそろお店に戻りますね。お疲れ様でした。")
+        await ctx.send("それでは、私はそろそろ失礼しますね。お疲れ様でした。")
         await ctx.voice_client.disconnect()
+
+@bot.command()
+async def mute(ctx):
+    muted_channels.add(ctx.channel.id)
+    await ctx.send("分かりました、少し静かにしていますね。（再開する時は !unmute と呼んでください）")
+
+@bot.command()
+async def unmute(ctx):
+    muted_channels.discard(ctx.channel.id)
+    await ctx.send("はい、またお話ししましょうか。")
 
 @bot.event
 async def on_message(message):
@@ -113,41 +148,54 @@ async def on_message(message):
         await bot.process_commands(message)
         return
 
+    channel_id = message.channel.id
     is_mentioned = bot.user in message.mentions
     is_in_vc = message.guild and message.guild.voice_client is not None
 
-    if is_mentioned or is_in_vc:
-        clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
-        if not clean_text:
-            return
+    if channel_id in muted_channels and not is_mentioned:
+        return
 
-        channel_id = message.channel.id
-        if channel_id not in chat_histories:
-            chat_histories[channel_id] = []
+    clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
+    if not clean_text:
+        return
 
-        chat_histories[channel_id].append(f"相手: {clean_text}")
-        recent_history = "\n".join(chat_histories[channel_id][-12:])
+    if channel_id not in chat_histories:
+        chat_histories[channel_id] = []
 
-        try:
-            async with message.channel.typing():
-                response = client.models.generate_content(
-                    model="gemini-3.5-flash",
-                    contents=f"これまでの会話:\n{recent_history}\n\nチノとしての返答:",
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        temperature=0.8,
+    chat_histories[channel_id].append(f"{message.author.display_name}: {clean_text}")
+    recent_history = "\n".join(chat_histories[channel_id][-8:])
+
+    try:
+        async with message.channel.typing():
+            reply_text = None
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model="gemini-3.5-flash-lite",
+                        contents=f"会話履歴:\n{recent_history}\n\n返答:",
+                        config=types.GenerateContentConfig(
+                            system_instruction=SYSTEM_PROMPT,
+                            temperature=0.85,
+                            max_output_tokens=150,
+                            thinking_config=types.ThinkingConfig(thinking_budget=0),
+                        )
                     )
-                )
-                reply_text = response.text.strip()
-                chat_histories[channel_id].append(f"チノ: {reply_text}")
+                    reply_text = response.text.strip()
+                    break
+                except Exception as api_err:
+                    if "503" in str(api_err) and attempt < 2:
+                        await asyncio.sleep(1.5)
+                    else:
+                        raise api_err
 
-                await message.reply(reply_text)
+            chat_histories[channel_id].append(f"私: {reply_text}")
+            await message.reply(reply_text)
 
-                if is_in_vc:
-                    await speak_text(message.guild.voice_client, reply_text)
+            if is_in_vc:
+                await speak_text(message.guild.voice_client, reply_text)
 
-        except Exception as e:
-            print(f"AI生成エラー: {e}")
-            await message.channel.send(f"すみません、少し考え事をしていて聞き逃してしまいました…。（原因: {e}）")
+    except Exception as e:
+        print(f"AI生成エラー: {e}")
+        await message.channel.send(f"すみません、少し考え事をしていて聞き逃してしまいました…。（原因: {e}）")
 
 bot.run(DISCORD_TOKEN)
