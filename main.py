@@ -131,7 +131,7 @@ async def on_message(message):
         try:
             async with message.channel.typing():
                 response = client.models.generate_content(
-                    model="gemini-2.5-flash",
+                    model="gemini-3.5-flash",
                     contents=f"これまでの会話:\n{recent_history}\n\nチノとしての返答:",
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,
