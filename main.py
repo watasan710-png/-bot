@@ -298,4 +298,11 @@ async def on_message(message):
         return
 
     clean_text = message.content.replace(f"<@{bot.user.id}>", "").strip()
-    if not clean_text:
+    if not clean_text:        return
+
+    async with message.channel.typing():
+        vc = message.guild.voice_client if is_in_vc else None
+        await generate_and_reply(message.channel, message.author.display_name, clean_text, vc, reply_message=message)
+
+bot.run(DISCORD_TOKEN)
+
