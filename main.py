@@ -7,14 +7,14 @@ from google.genai import types
 import edge_tts
 from aiohttp import web
 
-# 環境変数からキーを読み込む
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-# Gemini AIの初期化
-client = genai.Client(api_key=GEMINI_API_KEY)
+if GEMINI_API_KEY and GEMINI_API_KEY.startswith("AQ."):
+    client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
+else:
+    client = genai.Client(api_key=GEMINI_API_KEY)
 
-# チノちゃん風の性格設定
 SYSTEM_PROMPT = """
 あなたは『ご注文はうさぎですか？』の香風智乃（チノ）になりきって会話してください。
 ・一人称は「私」。相手には基本的に丁寧な敬語（「〜です」「〜ます」「〜でしょうか」）を使いますが、少しクールで人見知り、恥ずかしがり屋な一面があります。
@@ -24,16 +24,13 @@ SYSTEM_PROMPT = """
 ・自分がAIやBotであることは絶対に言わないでください。
 """
 
-# 会話履歴を保存する辞書（チャンネルごと）
 chat_histories = {}
 
-# Discord Botの設定（通話の出入りを検知する権限を有効化）
 intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# スリープ防止用の簡易Webサーバー
 async def handle_ping(request):
     return web.Response(text="Chino Bot is awake!")
 
@@ -46,26 +43,26 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
-# 音声を生成して通話で再生する関数
 async def speak_text(voice_client, text):
     if not voice_client or not voice_client.is_connected():
         return
-    output_file = "reply.mp3"
-    # 可愛らしい女性声（Nanami）を少し高めのトーンに設定
-    communicate = edge_tts.Communicate(text, "ja-JP-NanamiNeural", pitch="+18Hz", rate="+5%")
-    await communicate.save(output_file)
-    
-    while voice_client.is_playing():
-        await asyncio.sleep(0.5)
+    try:
+        output_file = "reply.mp3"
+        communicate = edge_tts.Communicate(text, "ja-JP-NanamiNeural", pitch="+18Hz", rate="+5%")
+        await communicate.save(output_file)
         
-    voice_client.play(discord.FFmpegPCMAudio(output_file))
+        while voice_client.is_playing():
+            await asyncio.sleep(0.5)
+            
+        voice_client.play(discord.FFmpegPCMAudio(output_file))
+    except Exception as e:
+        print(f"音声再生エラー: {e}")
 
 @bot.event
 async def on_ready():
     print(f"ログイン完了: {bot.user}")
     bot.loop.create_task(start_web_server())
 
-# ユーザーがVCに入ったら自動でついていく・誰もいなくなったら退出する処理
 @bot.event
 async def on_voice_state_update(member, before, after):
     if member.bot:
@@ -74,24 +71,23 @@ async def on_voice_state_update(member, before, after):
     guild = member.guild
     voice_client = guild.voice_client
 
-    # 1. ユーザーが新しくVCに入った（または移動した）場合
     if after.channel is not None and before.channel != after.channel:
-        if voice_client is None:
-            vc = await after.channel.connect()
-            await asyncio.sleep(1.0)
-            await speak_text(vc, f"{member.display_name}さん、お邪魔します。…何かお話しますか？")
-        elif voice_client.channel != after.channel:
-            await voice_client.move_to(after.channel)
+        try:
+            if voice_client is None:
+                vc = await after.channel.connect()
+                await asyncio.sleep(1.0)
+                await speak_text(vc, f"{member.display_name}さん、お邪魔します。…何かお話しますか？")
+            elif voice_client.channel != after.channel:
+                await voice_client.move_to(after.channel)
+        except Exception as e:
+            print(f"VC接続エラー: {e}")
 
-    # 2. ユーザーがVCから抜けた（または移動した）場合、Botだけ残っていたら自動退出
     if before.channel is not None and voice_client is not None:
         if voice_client.channel == before.channel:
-            # チャンネル内の人間（Bot以外）を数える
             humans = [m for m in before.channel.members if not m.bot]
             if len(humans) == 0:
                 await voice_client.disconnect()
 
-# 念のため手動コマンドも残しておく
 @bot.command()
 async def join(ctx):
     if ctx.author.voice:
@@ -110,7 +106,6 @@ async def leave(ctx):
         await ctx.send("それでは、私はそろそろお店に戻りますね。お疲れ様でした。")
         await ctx.voice_client.disconnect()
 
-# チャットへの返信処理
 @bot.event
 async def on_message(message):
     if message.author.bot:
@@ -154,7 +149,7 @@ async def on_message(message):
                     await speak_text(message.guild.voice_client, reply_text)
 
         except Exception as e:
-            print(f"エラー: {e}")
-            await message.channel.send("すみません、少し考え事をしていて聞き逃してしまいました…。")
+            print(f"AI生成エラー: {e}")
+            await message.channel.send(f"すみません、少し考え事をしていて聞き逃してしまいました…。（原因: {e}）")
 
 bot.run(DISCORD_TOKEN)
