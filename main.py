@@ -120,7 +120,6 @@ async def extract_and_save_memory(user_name, user_text, bot_reply):
         memo = res.text.strip()
         if memo and "NONE" not in memo.upper():
             await ch.send(f"[{date_tag}] {memo}")
-            print(f"長期記憶を保存しました: [{date_tag}] {memo}")
     except Exception as e:
         print(f"長期記憶保存エラー: {e}")
 
@@ -198,6 +197,25 @@ async def unmute(ctx):
     muted_channels.discard(ctx.channel.id)
     await ctx.send("はい、またお話ししましょうか。")
 
+async def generate_reply_safely(contents):
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=BASE_SYSTEM_PROMPT,
+                    temperature=0.85,
+                    max_output_tokens=150,
+                )
+            )
+            return response.text.strip()
+        except Exception as api_err:
+            if "503" in str(api_err) and attempt < 2:
+                await asyncio.sleep(1.5)
+            else:
+                raise api_err
+
 @bot.event
 async def on_message(message):
     if message.author.bot:
@@ -248,40 +266,15 @@ async def on_message(message):
         print(f"履歴取得エラー: {hist_err}")
 
     recent_history = "\n".join(history_lines)
-
-    prompt_text = f"""【現在の日時（日本時間）】{now_str}
-
-【長期記憶メモ（過去の大切な思い出・相手の情報）】
-{long_term_mem}
-
-【直近の会話履歴】
-{recent_history}
-
-返答:"""
+    prompt_text = f"【現在の日時（日本時間）】{now_str}\n\n【長期記憶メモ】\n{long_term_mem}\n\n【直近の会話履歴】\n{recent_history}\n\n返答:"
     contents = [prompt_text] + image_parts if image_parts else prompt_text
 
-    try:
-        async with message.channel.typing():
-            reply_text = None
-            for attempt in range(3):
-                try:
-                    response = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=BASE_SYSTEM_PROMPT,
-                            temperature=0.85,
-                            max_output_tokens=150,
-                        )
-                    )
-                    reply_text = response.text.strip()
-                    break
-                except Exception as api_err:
-                    if "503" in str(api_err) and attempt < 2:
-                        await asyncio.sleep(1.5)
-                    else:
-                        raise api_err
-
+    async with message.channel.typing():
+        reply_text = await generate_reply_safely(contents)
+        if reply_text:
             await message.reply(reply_text)
             if is_in_vc:
                 await speak_text(message.guild.voice_client, reply_text)
+            bot.loop.create_task(extract_and_save_memory(message.author.display_name, clean_text, reply_text))
+
+bot.run(DISCORD_TOKEN)
