@@ -285,4 +285,3 @@ async def on_message(message):
             await message.reply(reply_text)
             if is_in_vc:
                 await speak_text(message.guild.voice_client, reply_text)
-
